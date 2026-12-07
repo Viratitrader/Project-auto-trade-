@@ -74,14 +74,21 @@ with row1[1]:
 with row1[2]:
     option = st.selectbox("Option", ["CE", "PE", "Both"], key="option")
 
-# Separate CE / PE Maximum Premium inputs, placed directly below Delta/Ratio/Option
-# so they are immediately visible on mobile.
+# Show only the premium-cap input for the selected option type.
+# If Both is selected, show independent CE and PE caps.
 st.markdown('<div class="cell-title">Maximum Premium (LTP × Lot Size)</div>', unsafe_allow_html=True)
-premium_cols = st.columns(2, gap="small")
-with premium_cols[0]:
-    ce_max_premium = st.number_input("CE Max Premium (₹)", min_value=0, max_value=50000, value=50000, step=500, key="ce_max_premium")
-with premium_cols[1]:
-    pe_max_premium = st.number_input("PE Max Premium (₹)", min_value=0, max_value=50000, value=50000, step=500, key="pe_max_premium")
+ce_max_premium = int(st.session_state.get("ce_max_premium", 50000))
+pe_max_premium = int(st.session_state.get("pe_max_premium", 50000))
+if option == "CE":
+    ce_max_premium = st.number_input("CE Max Premium (₹)", min_value=0, max_value=50000, value=ce_max_premium, step=500, key="ce_max_premium")
+elif option == "PE":
+    pe_max_premium = st.number_input("PE Max Premium (₹)", min_value=0, max_value=50000, value=pe_max_premium, step=500, key="pe_max_premium")
+else:
+    premium_cols = st.columns(2, gap="small")
+    with premium_cols[0]:
+        ce_max_premium = st.number_input("CE Max Premium (₹)", min_value=0, max_value=50000, value=ce_max_premium, step=500, key="ce_max_premium")
+    with premium_cols[1]:
+        pe_max_premium = st.number_input("PE Max Premium (₹)", min_value=0, max_value=50000, value=pe_max_premium, step=500, key="pe_max_premium")
 
 st.divider()
 row2 = st.columns(3, gap="small")
