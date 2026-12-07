@@ -74,6 +74,15 @@ with row1[1]:
 with row1[2]:
     option = st.selectbox("Option", ["CE", "PE", "Both"], key="option")
 
+# Separate CE / PE Maximum Premium inputs, placed directly below Delta/Ratio/Option
+# so they are immediately visible on mobile.
+st.markdown('<div class="cell-title">Maximum Premium (LTP × Lot Size)</div>', unsafe_allow_html=True)
+premium_cols = st.columns(2, gap="small")
+with premium_cols[0]:
+    ce_max_premium = st.number_input("CE Max Premium (₹)", min_value=0, max_value=50000, value=50000, step=500, key="ce_max_premium")
+with premium_cols[1]:
+    pe_max_premium = st.number_input("PE Max Premium (₹)", min_value=0, max_value=50000, value=50000, step=500, key="pe_max_premium")
+
 st.divider()
 row2 = st.columns(3, gap="small")
 with row2[0]:
@@ -93,14 +102,6 @@ with row3[1]:
 with row3[2]:
     st.markdown('<div class="cell-title">Manual Scan</div>', unsafe_allow_html=True)
     manual_clicked = st.button("Manual Scan", type="primary", use_container_width=True)
-
-# New independent CE / PE premium limits. Existing controls and their order stay unchanged.
-st.divider()
-premium_cols = st.columns(2, gap="small")
-with premium_cols[0]:
-    ce_max_premium = st.number_input("CE Maximum Premium (₹)", min_value=0, max_value=50000, value=50000, step=500, key="ce_max_premium")
-with premium_cols[1]:
-    pe_max_premium = st.number_input("PE Maximum Premium (₹)", min_value=0, max_value=50000, value=50000, step=500, key="pe_max_premium")
 
 # ------------------------- Scanner engine -------------------------
 RATIOS = {"1:3": (1, 3), "3:10": (3, 10), "1:4": (1, 4), "2:7": (2, 7)}
