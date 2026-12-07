@@ -8,6 +8,8 @@ import tempfile
 import requests
 from datetime import date
 from typing import Dict, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import local
 
 import pandas as pd
 import streamlit as st
@@ -335,6 +337,7 @@ def iter_json_array_from_gzip(path: str):
                 yield item
 
 
+@st.cache_data(ttl=None, show_spinner=False)
 def load_nse_fo_equity_master() -> pd.DataFrame:
     """Stream the compressed master and retain only NSE equity option contracts."""
     records = []
@@ -392,9 +395,18 @@ def get_selected_expiry(group: pd.DataFrame, selected: str) -> Optional[str]:
     return dates[min(index, len(dates) - 1)]
 
 
+_HTTP_LOCAL = local()
+
+def _worker_session() -> requests.Session:
+    session = getattr(_HTTP_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _HTTP_LOCAL.session = session
+    return session
+
 def fetch_one_option_chain(instrument_key: str, expiry_date: str) -> list:
     url = f"{UPSTOX_BASE}/option/chain"
-    response = requests.get(url, params={"instrument_key": instrument_key, "expiry_date": expiry_date}, headers=upstox_headers(), timeout=18)
+    response = _worker_session().get(url, params={"instrument_key": instrument_key, "expiry_date": expiry_date}, headers=upstox_headers(), timeout=18)
     if response.status_code == 429:
         raise RuntimeError("Upstox API rate limit (429). થોડા સમય પછી ફરી Scan કરો.")
     if response.status_code == 401:
@@ -406,78 +418,94 @@ def fetch_one_option_chain(instrument_key: str, expiry_date: str) -> list:
     return payload.get("data", [])
 
 
+def _scan_one_stock(task) -> tuple[str, int, list, Optional[str], bool]:
+    """Fetch and scan one underlying. Trading calculations are delegated unchanged to run_scanner()."""
+    symbol, underlying_key, contracts, expiry_choice, option_choice, cfg = task
+    try:
+        chosen_expiry = get_selected_expiry(contracts, expiry_choice)
+        if not chosen_expiry:
+            return str(symbol), 0, [], "selected expiry not found", False
+
+        chain = fetch_one_option_chain(str(underlying_key), chosen_expiry)
+        lot_by_key = dict(zip(contracts["instrument_key"].astype(str), contracts["lot_size"].astype(int)))
+        stock_records = []
+
+        for item in chain:
+            strike = item.get("strike_price")
+            if strike is None:
+                continue
+            for opt, field in (("CE", "call_options"), ("PE", "put_options")):
+                if option_choice not in ("Both", opt):
+                    continue
+                leg = item.get(field) or {}
+                market = leg.get("market_data") or {}
+                greeks = leg.get("option_greeks") or {}
+                instrument_key = str(leg.get("instrument_key", ""))
+                premium = market.get("ltp")
+                delta = greeks.get("delta")
+                iv = greeks.get("iv")
+                lot = lot_by_key.get(instrument_key)
+                if premium is None or delta is None or iv is None or not lot:
+                    continue
+                stock_records.append({
+                    "symbol": str(symbol), "strike": float(strike), "option": opt,
+                    "expiry": chosen_expiry, "delta": float(delta), "iv": float(iv),
+                    "premium": float(premium), "lot_size": int(lot),
+                    "ban": False, "result_date": ""
+                })
+
+        fetched_count = len(stock_records)
+        result_records = []
+        if stock_records:
+            stock_df = pd.DataFrame.from_records(stock_records)
+            stock_result = run_scanner(stock_df, cfg)
+            if not stock_result.empty:
+                result_records = stock_result.to_dict("records")
+            del stock_result, stock_df
+        del stock_records, chain, lot_by_key
+        return str(symbol), fetched_count, result_records, None, True
+
+    except Exception as exc:
+        return str(symbol), 0, [], str(exc), False
+    finally:
+        # No artificial per-stock sleep: the bounded 5-worker pool controls concurrency.
+        pass
+
+
 def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict, progress) -> tuple[pd.DataFrame, dict]:
-    """Auto Trade scan: fetch, scan, retain matches, then release each stock chain."""
+    """Parallel fetch/scan with bounded concurrency; per-stock trading logic is unchanged."""
     master = load_nse_fo_equity_master()
     if master.empty:
         raise RuntimeError("Upstox masterમાં NSE F&O Equity options મળ્યા નથી.")
 
-    # Group iterator avoids building a second list containing 218 copied DataFrames.
     grouped = master.groupby(["underlying_symbol", "underlying_key"], sort=True)
-    total = grouped.ngroups
+    tasks = [
+        (symbol, underlying_key, contracts, expiry_choice, option_choice, cfg)
+        for (symbol, underlying_key), contracts in grouped
+    ]
+    total = len(tasks)
     matched_rows = []
     errors = []
     fetched_rows = 0
     scanned = 0
 
-    for number, ((symbol, underlying_key), contracts) in enumerate(grouped, start=1):
-        chosen_expiry = get_selected_expiry(contracts, expiry_choice)
-        if not chosen_expiry:
-            errors.append(f"{symbol}: selected expiry not found")
-            progress.progress(number / max(total, 1), text=f"Upstox Option Chain: {number}/{total} stocks")
-            continue
+    # Match the known-fast scanner's 5-worker pattern. Keep Streamlit UI updates
+    # on the main thread; each worker only fetches and calculates one stock.
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="project-a-scan") as executor:
+        futures = [executor.submit(_scan_one_stock, task) for task in tasks]
+        for number, future in enumerate(as_completed(futures), start=1):
+            symbol, row_count, result_records, error, was_scanned = future.result()
+            fetched_rows += row_count
+            if result_records:
+                matched_rows.extend(result_records)
+            if was_scanned:
+                scanned += 1
+            if error and len(errors) < 8:
+                errors.append(f"{symbol}: {error}")
 
-        try:
-            chain = fetch_one_option_chain(str(underlying_key), chosen_expiry)
-            lot_by_key = dict(zip(contracts["instrument_key"].astype(str), contracts["lot_size"].astype(int)))
-            stock_records = []
+            progress.progress(number / max(total, 1), text=f"Auto Trade Scan: {number}/{total} stocks")
 
-            for item in chain:
-                strike = item.get("strike_price")
-                if strike is None:
-                    continue
-                for opt, field in (("CE", "call_options"), ("PE", "put_options")):
-                    if option_choice not in ("Both", opt):
-                        continue
-                    leg = item.get(field) or {}
-                    market = leg.get("market_data") or {}
-                    greeks = leg.get("option_greeks") or {}
-                    instrument_key = str(leg.get("instrument_key", ""))
-                    premium = market.get("ltp")
-                    delta = greeks.get("delta")
-                    iv = greeks.get("iv")
-                    lot = lot_by_key.get(instrument_key)
-                    if premium is None or delta is None or iv is None or not lot:
-                        continue
-                    stock_records.append({
-                        "symbol": str(symbol), "strike": float(strike), "option": opt,
-                        "expiry": chosen_expiry, "delta": float(delta), "iv": float(iv),
-                        "premium": float(premium), "lot_size": int(lot),
-                        "ban": False, "result_date": ""
-                    })
-
-            fetched_rows += len(stock_records)
-            if stock_records:
-                # Process one company's chain immediately; keep only matching rows.
-                stock_df = pd.DataFrame.from_records(stock_records)
-                stock_result = run_scanner(stock_df, cfg)
-                if not stock_result.empty:
-                    matched_rows.extend(stock_result.to_dict("records"))
-                del stock_result, stock_df
-            del stock_records, chain, lot_by_key
-            scanned += 1
-
-        except Exception as exc:
-            if len(errors) < 8:
-                errors.append(f"{symbol}: {exc}")
-
-        progress.progress(number / max(total, 1), text=f"Auto Trade Scan: {number}/{total} stocks")
-        # Keep request pacing gentle and periodically return temporary objects to Python.
-        time.sleep(0.20)
-        if number % 10 == 0:
-            gc.collect()
-
-    del master
+    del tasks, futures, master
     gc.collect()
     if not scanned and errors:
         raise RuntimeError("કોઈ શેર સ્કેન થઈ શક્યો નથી. " + " | ".join(errors[:5]))
