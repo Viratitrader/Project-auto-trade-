@@ -159,83 +159,110 @@ def prepare_chain(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
 
 def build_company_result(g: pd.DataFrame, cfg: dict) -> Optional[dict]:
+    """Build the same qualifying result using indexed Python records instead of nested pandas iterrows/filtering."""
     ratio_pair = RATIOS[cfg["ratio"]]
     option_rows = []
-    for opt in (["CE", "PE"] if cfg["option"] == "Both" else [cfg["option"]]):
-        go = g[g["option"] == opt].copy()
+
+    selected_options = ("CE", "PE") if cfg["option"] == "Both" else (cfg["option"],)
+    for opt in selected_options:
+        go = g[g["option"] == opt]
         if go.empty:
             continue
         expiry = month_expiry_rank(go["expiry"].tolist(), cfg["expiry"])
         if not expiry:
             continue
-        go = go[go["expiry"].astype(str) == str(expiry)].sort_values("strike")
-        # Every strike in selected delta range is a possible base candidate.
-        all_rows = g[(g["option"] == opt) & (g["expiry"].astype(str) == str(expiry))].copy()
-        all_rows = all_rows.sort_values("strike").reset_index(drop=True)
-        candidates = all_rows[(all_rows["delta"].abs() >= cfg["delta_min"]) & (all_rows["delta"].abs() <= cfg["delta_max"])]
-        for _, base in candidates.iterrows():
-            # Target is the nearest higher strike whose IV is at least Base IV + VOL gap.
-            after = all_rows[all_rows["strike"] > base["strike"]]
+
+        # Preserve the original strike ordering and first-row behavior for duplicate strikes.
+        all_rows = (
+            g[(g["option"] == opt) & (g["expiry"].astype(str) == str(expiry))]
+            .sort_values("strike")
+            .reset_index(drop=True)
+        )
+        if all_rows.empty:
+            continue
+
+        records = all_rows.to_dict("records")
+        first_by_strike = {}
+        for record in records:
+            first_by_strike.setdefault(float(record["strike"]), record)
+
+        # Same median strike step and same candidate delta bounds as the original implementation.
+        median_step = all_rows["strike"].diff().dropna().median()
+        step_size = float(median_step or 1)
+        steps_for_gap = max(step_size, 1)
+        abs_min = float(cfg["delta_min"])
+        abs_max = float(cfg["delta_max"])
+
+        for base_index, base in enumerate(records):
+            base_delta = abs(float(base["delta"]))
+            if base_delta < abs_min or base_delta > abs_max:
+                continue
+
+            base_strike_value = float(base["strike"])
+            base_iv = float(base["iv"])
             target = None
-            for _, cand in after.iterrows():
-                if cand["iv"] >= base["iv"] + cfg["vol_gap"]:
+            # Records are already strike-sorted; stop at the first qualifying higher strike.
+            for cand in records[base_index + 1:]:
+                if float(cand["strike"]) > base_strike_value and float(cand["iv"]) >= base_iv + float(cfg["vol_gap"]):
                     target = cand
                     break
             if target is None:
                 continue
-            gap = float(target["strike"] - base["strike"])
-            base_strike = float(base["strike"] - gap)
-            base_leg = all_rows[all_rows["strike"] == base_strike]
-            if base_leg.empty:
+
+            target_strike_value = float(target["strike"])
+            gap = float(target_strike_value - base_strike_value)
+            base_strike = float(base_strike_value - gap)
+            base_leg = first_by_strike.get(base_strike)
+            if base_leg is None:
                 continue
-            base_leg = base_leg.iloc[0]
-            # For CE, first leg is lower strike; for PE, first leg is higher strike.
-            # Pair builder follows the same directional gap on the option chain.
+
             def get_pair(first_strike: float, second_strike: float):
-                p1 = all_rows[all_rows["strike"] == first_strike]
-                p2 = all_rows[all_rows["strike"] == second_strike]
-                if p1.empty or p2.empty:
+                p1 = first_by_strike.get(float(first_strike))
+                p2 = first_by_strike.get(float(second_strike))
+                if p1 is None or p2 is None:
                     return None
-                return p1.iloc[0], p2.iloc[0]
-            # Base spread: base strike minus gap versus base strike.
-            base_pair = get_pair(base_strike, float(base["strike"]))
-            target_pair = get_pair(float(base["strike"]), float(target["strike"]))
+                return p1, p2
+
+            base_pair = get_pair(base_strike, base_strike_value)
+            target_pair = get_pair(base_strike_value, target_strike_value)
             if not base_pair or not target_pair:
                 continue
-            base_amt, base_kind = spread_value(float(base_pair[0]["premium"]), float(base_pair[1]["premium"]), ratio_pair, int(base["lot_size"]))
-            target_amt, target_kind = spread_value(float(target_pair[0]["premium"]), float(target_pair[1]["premium"]), ratio_pair, int(base["lot_size"]))
-            # Review candidates are all consecutive offsets between base and target, excluding Targeted Spread.
+
+            lot_size = int(base["lot_size"])
+            base_amt, base_kind = spread_value(float(base_pair[0]["premium"]), float(base_pair[1]["premium"]), ratio_pair, lot_size)
+            target_amt, target_kind = spread_value(float(target_pair[0]["premium"]), float(target_pair[1]["premium"]), ratio_pair, lot_size)
+
             review_matches = []
-            steps = int(round(gap / max(float(all_rows["strike"].diff().dropna().median() or 1), 1)))
-            step_size = float(all_rows["strike"].diff().dropna().median() or 1)
+            steps = int(round(gap / max(steps_for_gap, 1)))
             for n in range(1, max(steps, 1)):
-                p = get_pair(base_strike + n * step_size, float(base["strike"]) + n * step_size)
-                if not p:
+                pair = get_pair(base_strike + n * step_size, base_strike_value + n * step_size)
+                if not pair:
                     continue
-                amt, kind = spread_value(float(p[0]["premium"]), float(p[1]["premium"]), ratio_pair, int(base["lot_size"]))
-                review_matches.append({"name": f"R{n}", "amount": amt, "kind": kind})
-            # Result filter: any Base or Review spread can satisfy it; never Targeted.
+                amount, kind = spread_value(float(pair[0]["premium"]), float(pair[1]["premium"]), ratio_pair, lot_size)
+                review_matches.append({"name": f"R{n}", "amount": amount, "kind": kind})
+
             eligible_result = []
             for item in [{"name": "BASE", "amount": base_amt, "kind": base_kind}] + review_matches:
                 if within_limit(item["amount"], cfg["result_limit"]):
                     eligible_result.append(item)
             if not eligible_result or not within_limit(target_amt, cfg["cost_limit"]):
                 continue
-            # Best matching spread determines ranking and is recorded for transparency.
+
             if cfg["result_limit"] >= 0:
                 chosen = max(eligible_result, key=lambda z: z["amount"])
             else:
                 chosen = min(eligible_result, key=lambda z: z["amount"])
-            # Card shows Targeted, Base, and one spread immediately before Targeted.
+
             review_display = None
             if steps >= 1:
-                review_display = get_pair(float(base["strike"]) - step_size, float(target["strike"]) - step_size)
+                review_display = get_pair(base_strike_value - step_size, target_strike_value - step_size)
             if review_display:
-                r_amt, r_kind = spread_value(float(review_display[0]["premium"]), float(review_display[1]["premium"]), ratio_pair, int(base["lot_size"]))
+                r_amt, r_kind = spread_value(float(review_display[0]["premium"]), float(review_display[1]["premium"]), ratio_pair, lot_size)
                 review_text = f"{review_display[0]['strike']:g}/{review_display[1]['strike']:g}"
                 review_price = f"{review_display[0]['premium']:g}/{review_display[1]['premium']:g}"
             else:
                 r_amt, r_kind, review_text, review_price = None, "—", "—", "—"
+
             option_rows.append({
                 "Company": str(base["symbol"]), "Option": opt, "Delta": round(float(base["delta"]), 3),
                 "Result Date": str(base.get("result_date", "—")), "Targeted Strike": f"{base['strike']:g}/{target['strike']:g}",
@@ -243,12 +270,13 @@ def build_company_result(g: pd.DataFrame, cfg: dict) -> Optional[dict]:
                 "Base Strike": f"{base_pair[0]['strike']:g}/{base_pair[1]['strike']:g}", "Base Price": f"{base_pair[0]['premium']:g}/{base_pair[1]['premium']:g}",
                 "Base D/C": f"{base_kind} ₹{abs(base_amt):,.0f}", "Review Strike": review_text, "Review Price": review_price,
                 "Review D/C": f"{r_kind} ₹{abs(r_amt):,.0f}" if r_amt is not None else "—",
-                "Lot Size": int(base["lot_size"]), "Review Name": f"R{max(steps - 1, 0)}" if steps > 1 else "",
+                "Lot Size": lot_size, "Review Name": f"R{max(steps - 1, 0)}" if steps > 1 else "",
                 "Matched Spread": chosen["name"], "Matched Amount": chosen["amount"], "F&O Ban": bool(base["ban"])
             })
+
     if not option_rows:
         return None
-    # If CE and PE both qualify for same symbol, keep the best qualifying result row.
+    # Same CE/PE winner selection as before.
     return sorted(option_rows, key=lambda z: z["Matched Amount"], reverse=(cfg["result_limit"] >= 0))[0]
 
 
@@ -397,16 +425,19 @@ def get_selected_expiry(group: pd.DataFrame, selected: str) -> Optional[str]:
 
 _HTTP_LOCAL = local()
 
+
 def _worker_session() -> requests.Session:
+    """Reuse one HTTP connection pool per scan worker."""
     session = getattr(_HTTP_LOCAL, "session", None)
     if session is None:
         session = requests.Session()
         _HTTP_LOCAL.session = session
     return session
 
+
 def fetch_one_option_chain(instrument_key: str, expiry_date: str) -> list:
     url = f"{UPSTOX_BASE}/option/chain"
-    response = _worker_session().get(url, params={"instrument_key": instrument_key, "expiry_date": expiry_date}, headers=upstox_headers(), timeout=18)
+    response = _worker_session().get(url, params={"instrument_key": instrument_key, "expiry_date": expiry_date}, headers=upstox_headers(), timeout=(5, 15))
     if response.status_code == 429:
         raise RuntimeError("Upstox API rate limit (429). થોડા સમય પછી ફરી Scan કરો.")
     if response.status_code == 401:
@@ -418,8 +449,8 @@ def fetch_one_option_chain(instrument_key: str, expiry_date: str) -> list:
     return payload.get("data", [])
 
 
-def _scan_one_stock(task) -> tuple[str, int, list, Optional[str], bool]:
-    """Fetch and scan one underlying. Trading calculations are delegated unchanged to run_scanner()."""
+def _scan_one_stock(task):
+    """Fetch one stock's option chain and pass it through the existing scanner."""
     symbol, underlying_key, contracts, expiry_choice, option_choice, cfg = task
     try:
         chosen_expiry = get_selected_expiry(contracts, expiry_choice)
@@ -429,12 +460,13 @@ def _scan_one_stock(task) -> tuple[str, int, list, Optional[str], bool]:
         chain = fetch_one_option_chain(str(underlying_key), chosen_expiry)
         lot_by_key = dict(zip(contracts["instrument_key"].astype(str), contracts["lot_size"].astype(int)))
         stock_records = []
+        selected_legs = (("CE", "call_options"), ("PE", "put_options"))
 
         for item in chain:
             strike = item.get("strike_price")
             if strike is None:
                 continue
-            for opt, field in (("CE", "call_options"), ("PE", "put_options")):
+            for opt, field in selected_legs:
                 if option_choice not in ("Both", opt):
                     continue
                 leg = item.get(field) or {}
@@ -464,16 +496,12 @@ def _scan_one_stock(task) -> tuple[str, int, list, Optional[str], bool]:
             del stock_result, stock_df
         del stock_records, chain, lot_by_key
         return str(symbol), fetched_count, result_records, None, True
-
     except Exception as exc:
         return str(symbol), 0, [], str(exc), False
-    finally:
-        # No artificial per-stock sleep: the bounded 5-worker pool controls concurrency.
-        pass
 
 
 def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict, progress) -> tuple[pd.DataFrame, dict]:
-    """Parallel fetch/scan with bounded concurrency; per-stock trading logic is unchanged."""
+    """Manual scan: cached master + five concurrent option-chain requests."""
     master = load_nse_fo_equity_master()
     if master.empty:
         raise RuntimeError("Upstox masterમાં NSE F&O Equity options મળ્યા નથી.")
@@ -489,30 +517,32 @@ def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict,
     fetched_rows = 0
     scanned = 0
 
-    # Match the known-fast scanner's 5-worker pattern. Keep Streamlit UI updates
-    # on the main thread; each worker only fetches and calculates one stock.
-    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="project-a-scan") as executor:
-        futures = [executor.submit(_scan_one_stock, task) for task in tasks]
-        for number, future in enumerate(as_completed(futures), start=1):
-            symbol, row_count, result_records, error, was_scanned = future.result()
-            fetched_rows += row_count
-            if result_records:
-                matched_rows.extend(result_records)
-            if was_scanned:
-                scanned += 1
-            if error and len(errors) < 8:
-                errors.append(f"{symbol}: {error}")
+    # Keep API concurrency at five, matching the known-fast scanner's worker count.
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="project-a-manual") as executor:
+        future_to_symbol = {executor.submit(_scan_one_stock, task): task[0] for task in tasks}
+        for number, future in enumerate(as_completed(future_to_symbol), start=1):
+            symbol = future_to_symbol[future]
+            try:
+                returned_symbol, row_count, result_records, error, was_scanned = future.result()
+                fetched_rows += row_count
+                if result_records:
+                    matched_rows.extend(result_records)
+                if was_scanned:
+                    scanned += 1
+                if error and len(errors) < 8:
+                    errors.append(f"{returned_symbol}: {error}")
+            except Exception as exc:
+                if len(errors) < 8:
+                    errors.append(f"{symbol}: {exc}")
+            progress.progress(number / max(total, 1), text=f"Manual Scan: {number}/{total} stocks")
 
-            progress.progress(number / max(total, 1), text=f"Auto Trade Scan: {number}/{total} stocks")
-
-    del tasks, futures, master
-    gc.collect()
+    del tasks, future_to_symbol, master
     if not scanned and errors:
         raise RuntimeError("કોઈ શેર સ્કેન થઈ શક્યો નથી. " + " | ".join(errors[:5]))
 
     results = pd.DataFrame.from_records(matched_rows)
     if not results.empty:
-        results = results.sort_values("Matched Amount", ascending=(cfg["result_limit"] < 0)).reset_index(drop=True)
+        results = results.sort_values("Matched Amount", ascending=(cfg["result_limit"] < 0), kind="stable").reset_index(drop=True)
     stats = {"stocks": total, "scanned": scanned, "rows": fetched_rows, "errors": errors}
     return results, stats
 
