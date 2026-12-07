@@ -202,7 +202,8 @@ def build_company_result(g: pd.DataFrame, cfg: dict) -> Optional[dict]:
             base_iv = float(base["iv"])
             target = None
             # Records are already strike-sorted; stop at the first qualifying higher strike.
-            for cand in records[base_index + 1:]:
+            for cand_index in range(base_index + 1, len(records)):
+                cand = records[cand_index]
                 if float(cand["strike"]) > base_strike_value and float(cand["iv"]) >= base_iv + float(cfg["vol_gap"]):
                     target = cand
                     break
@@ -436,32 +437,53 @@ def _worker_session() -> requests.Session:
 
 
 def fetch_one_option_chain(instrument_key: str, expiry_date: str) -> list:
+    """Fetch one chain, retrying a single transient failure with a short backoff."""
     url = f"{UPSTOX_BASE}/option/chain"
-    response = _worker_session().get(url, params={"instrument_key": instrument_key, "expiry_date": expiry_date}, headers=upstox_headers(), timeout=(5, 15))
-    if response.status_code == 429:
-        raise RuntimeError("Upstox API rate limit (429). થોડા સમય પછી ફરી Scan કરો.")
-    if response.status_code == 401:
-        raise RuntimeError("Upstox Access Token અમાન્ય અથવા expire થયો છે. Render Environmentમાં નવો token મૂકો.")
-    response.raise_for_status()
-    payload = response.json()
-    if payload.get("status") != "success":
-        raise RuntimeError(str(payload.get("errors") or payload))
-    return payload.get("data", [])
+    params = {"instrument_key": instrument_key, "expiry_date": expiry_date}
+    headers = upstox_headers()
+    session = _worker_session()
+
+    for attempt in range(2):
+        response = session.get(url, params=params, headers=headers, timeout=(4, 12))
+        if response.status_code == 401:
+            raise RuntimeError("Upstox Access Token અમાન્ય અથવા expire થયો છે. Render Environmentમાં નવો token મૂકો.")
+        if response.status_code == 429:
+            if attempt == 0:
+                retry_after = response.headers.get("Retry-After", "1")
+                try:
+                    wait_seconds = min(max(float(retry_after), 0.5), 2.0)
+                except (TypeError, ValueError):
+                    wait_seconds = 1.0
+                time.sleep(wait_seconds)
+                continue
+            raise RuntimeError("Upstox API rate limit (429). થોડા સમય પછી ફરી Scan કરો.")
+        if response.status_code in (500, 502, 503, 504) and attempt == 0:
+            time.sleep(0.35)
+            continue
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("status") != "success":
+            raise RuntimeError(str(payload.get("errors") or payload))
+        return payload.get("data", [])
+    return []
 
 
 def _scan_one_stock(task):
-    """Fetch one stock's option chain and pass it through the existing scanner."""
-    symbol, underlying_key, contracts, expiry_choice, option_choice, cfg = task
+    """Fetch and calculate one stock; skip redundant pandas cleaning/groupby work."""
+    symbol, underlying_key, chosen_expiry, lot_by_key, option_choice, cfg = task
+    started = time.perf_counter()
+    api_seconds = 0.0
     try:
-        chosen_expiry = get_selected_expiry(contracts, expiry_choice)
         if not chosen_expiry:
-            return str(symbol), 0, [], "selected expiry not found", False
+            return str(symbol), 0, [], "selected expiry not found", False, 0.0, 0.0
 
+        api_started = time.perf_counter()
         chain = fetch_one_option_chain(str(underlying_key), chosen_expiry)
-        lot_by_key = dict(zip(contracts["instrument_key"].astype(str), contracts["lot_size"].astype(int)))
+        api_seconds = time.perf_counter() - api_started
+
+        process_started = time.perf_counter()
         stock_records = []
         selected_legs = (("CE", "call_options"), ("PE", "put_options"))
-
         for item in chain:
             strike = item.get("strike_price")
             if strike is None:
@@ -489,42 +511,56 @@ def _scan_one_stock(task):
         fetched_count = len(stock_records)
         result_records = []
         if stock_records:
+            # Every record above is already normalized and valid. Calling run_scanner()
+            # would repeat numeric conversion, dropna, filtering, groupby and DataFrame
+            # construction. Feed the same normalized rows to the existing company logic.
             stock_df = pd.DataFrame.from_records(stock_records)
-            stock_result = run_scanner(stock_df, cfg)
-            if not stock_result.empty:
-                result_records = stock_result.to_dict("records")
-            del stock_result, stock_df
+            company_result = build_company_result(stock_df, cfg)
+            if company_result:
+                result_records = [company_result]
+            del stock_df
+        process_seconds = time.perf_counter() - process_started
         del stock_records, chain, lot_by_key
-        return str(symbol), fetched_count, result_records, None, True
+        return str(symbol), fetched_count, result_records, None, True, api_seconds, process_seconds
     except Exception as exc:
-        return str(symbol), 0, [], str(exc), False
+        return str(symbol), 0, [], str(exc), False, api_seconds, max(0.0, time.perf_counter() - started - api_seconds)
 
 
 def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict, progress) -> tuple[pd.DataFrame, dict]:
-    """Manual scan: cached master + five concurrent option-chain requests."""
+    """Manual scan using cached master, precomputed per-stock metadata and 10 workers."""
+    scan_started = time.perf_counter()
     master = load_nse_fo_equity_master()
     if master.empty:
         raise RuntimeError("Upstox masterમાં NSE F&O Equity options મળ્યા નથી.")
 
-    grouped = master.groupby(["underlying_symbol", "underlying_key"], sort=True)
-    tasks = [
-        (symbol, underlying_key, contracts, expiry_choice, option_choice, cfg)
-        for (symbol, underlying_key), contracts in grouped
-    ]
+    tasks = []
+    for (symbol, underlying_key), contracts in master.groupby(["underlying_symbol", "underlying_key"], sort=True):
+        chosen_expiry = get_selected_expiry(contracts, expiry_choice)
+        if not chosen_expiry:
+            continue
+        lot_by_key = dict(zip(contracts["instrument_key"].astype(str), contracts["lot_size"].astype(int)))
+        tasks.append((symbol, underlying_key, chosen_expiry, lot_by_key, option_choice, cfg))
+
     total = len(tasks)
     matched_rows = []
     errors = []
     fetched_rows = 0
     scanned = 0
+    api_seconds_total = 0.0
+    process_seconds_total = 0.0
+    completed_since_ui = 0
 
-    # Keep API concurrency at five, matching the known-fast scanner's worker count.
-    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="project-a-manual") as executor:
+    # Upstox currently documents 50 standard API requests/sec and 500/minute.
+    # Ten concurrent workers speed up network waiting without approaching the per-second cap.
+    with ThreadPoolExecutor(max_workers=10, thread_name_prefix="project-a-manual") as executor:
         future_to_symbol = {executor.submit(_scan_one_stock, task): task[0] for task in tasks}
         for number, future in enumerate(as_completed(future_to_symbol), start=1):
             symbol = future_to_symbol[future]
             try:
-                returned_symbol, row_count, result_records, error, was_scanned = future.result()
+                returned_symbol, row_count, result_records, error, was_scanned, api_s, process_s = future.result()
                 fetched_rows += row_count
+                api_seconds_total += api_s
+                process_seconds_total += process_s
                 if result_records:
                     matched_rows.extend(result_records)
                 if was_scanned:
@@ -534,7 +570,11 @@ def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict,
             except Exception as exc:
                 if len(errors) < 8:
                     errors.append(f"{symbol}: {exc}")
-            progress.progress(number / max(total, 1), text=f"Manual Scan: {number}/{total} stocks")
+
+            # Updating Streamlit's progress widget for every single stock adds UI overhead.
+            # Refresh it every five completions and always on the final stock.
+            if number % 5 == 0 or number == total:
+                progress.progress(number / max(total, 1), text=f"Manual Scan: {number}/{total} stocks")
 
     del tasks, future_to_symbol, master
     if not scanned and errors:
@@ -543,7 +583,13 @@ def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict,
     results = pd.DataFrame.from_records(matched_rows)
     if not results.empty:
         results = results.sort_values("Matched Amount", ascending=(cfg["result_limit"] < 0), kind="stable").reset_index(drop=True)
-    stats = {"stocks": total, "scanned": scanned, "rows": fetched_rows, "errors": errors}
+
+    elapsed = time.perf_counter() - scan_started
+    stats = {
+        "stocks": total, "scanned": scanned, "rows": fetched_rows, "errors": errors,
+        "elapsed_seconds": round(elapsed, 2), "api_seconds_sum": round(api_seconds_total, 2),
+        "processing_seconds_sum": round(process_seconds_total, 2), "workers": 10
+    }
     return results, stats
 
 st.caption("Market Data: Upstox API • NSE F&O Equityના બધા ઉપલબ્ધ શેર • Manual Scan default • Auto Scan OFF")
@@ -571,7 +617,7 @@ else:
                 st.session_state["scan_results"] = results
                 st.session_state["scan_timestamp"] = pd.Timestamp.now().strftime("%d-%m-%Y %H:%M:%S")
                 st.session_state["api_stats"] = api_stats
-            st.success(f"API Scan પૂર્ણ: {api_stats['scanned']}/{api_stats['stocks']} F&O શેર તપાસ્યા • {api_stats['rows']} option rows તપાસ્યાં • {len(results)} Results.")
+            st.success(f"API Scan પૂર્ણ: {api_stats['scanned']}/{api_stats['stocks']} F&O શેર તપાસ્યા • {api_stats['rows']} option rows તપાસ્યાં • {len(results)} Results • {api_stats['elapsed_seconds']} sec • {api_stats['workers']} workers.")
             if api_stats["errors"]:
                 st.warning(f"{len(api_stats['errors'])} શેરની API વિનંતી નિષ્ફળ ગઈ. નીચેના પ્રથમ 5 જુઓ: " + " | ".join(api_stats["errors"][:5]))
         except Exception as exc:
