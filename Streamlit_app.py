@@ -9,7 +9,7 @@ import requests
 from datetime import date
 from typing import Dict, List, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import local
+from threading import local, Lock
 
 import pandas as pd
 import streamlit as st
@@ -426,6 +426,36 @@ def get_selected_expiry(group: pd.DataFrame, selected: str) -> Optional[str]:
 
 _HTTP_LOCAL = local()
 
+# A shared request gate prevents all worker threads from hitting the API at once.
+# Five workers match the known-fast legacy scanner; a light 50 ms launch spacing
+# smooths bursts without adding a long fixed delay to every stock.
+_REQUEST_GATE_LOCK = Lock()
+_NEXT_REQUEST_AT = 0.0
+_GLOBAL_COOLDOWN_UNTIL = 0.0
+_MIN_REQUEST_INTERVAL = 0.05
+
+
+def _wait_for_request_slot() -> None:
+    global _NEXT_REQUEST_AT
+    while True:
+        with _REQUEST_GATE_LOCK:
+            now = time.monotonic()
+            ready_at = max(_NEXT_REQUEST_AT, _GLOBAL_COOLDOWN_UNTIL)
+            if now >= ready_at:
+                _NEXT_REQUEST_AT = now + _MIN_REQUEST_INTERVAL
+                return
+            wait_for = ready_at - now
+        time.sleep(min(wait_for, 0.5))
+
+
+def _apply_global_cooldown(seconds: float) -> None:
+    global _GLOBAL_COOLDOWN_UNTIL
+    with _REQUEST_GATE_LOCK:
+        _GLOBAL_COOLDOWN_UNTIL = max(
+            _GLOBAL_COOLDOWN_UNTIL,
+            time.monotonic() + max(0.5, float(seconds)),
+        )
+
 
 def _worker_session() -> requests.Session:
     """Reuse one HTTP connection pool per scan worker."""
@@ -437,28 +467,31 @@ def _worker_session() -> requests.Session:
 
 
 def fetch_one_option_chain(instrument_key: str, expiry_date: str) -> list:
-    """Fetch one chain, retrying a single transient failure with a short backoff."""
+    """Fetch one chain with coordinated 429 cooldown and bounded retries."""
     url = f"{UPSTOX_BASE}/option/chain"
     params = {"instrument_key": instrument_key, "expiry_date": expiry_date}
     headers = upstox_headers()
     session = _worker_session()
 
-    for attempt in range(2):
+    for attempt in range(4):
+        _wait_for_request_slot()
         response = session.get(url, params=params, headers=headers, timeout=(4, 12))
         if response.status_code == 401:
             raise RuntimeError("Upstox Access Token અમાન્ય અથવા expire થયો છે. Render Environmentમાં નવો token મૂકો.")
         if response.status_code == 429:
-            if attempt == 0:
-                retry_after = response.headers.get("Retry-After", "1")
-                try:
-                    wait_seconds = min(max(float(retry_after), 0.5), 2.0)
-                except (TypeError, ValueError):
-                    wait_seconds = 1.0
-                time.sleep(wait_seconds)
+            retry_after = response.headers.get("Retry-After")
+            try:
+                wait_seconds = float(retry_after) if retry_after else (2.0 ** (attempt + 1))
+            except (TypeError, ValueError):
+                wait_seconds = 2.0 ** (attempt + 1)
+            # Respect the server's requested wait and pause every worker together.
+            wait_seconds = min(max(wait_seconds, 1.0), 60.0)
+            _apply_global_cooldown(wait_seconds)
+            if attempt < 3:
                 continue
-            raise RuntimeError("Upstox API rate limit (429). થોડા સમય પછી ફરી Scan કરો.")
-        if response.status_code in (500, 502, 503, 504) and attempt == 0:
-            time.sleep(0.35)
+            raise RuntimeError(f"Upstox API rate limit (429); {wait_seconds:.0f}s cooldown applied, retry limit reached.")
+        if response.status_code in (500, 502, 503, 504) and attempt < 3:
+            time.sleep(0.35 * (2 ** attempt))
             continue
         response.raise_for_status()
         payload = response.json()
@@ -527,7 +560,7 @@ def _scan_one_stock(task):
 
 
 def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict, progress) -> tuple[pd.DataFrame, dict]:
-    """Manual scan using cached master, precomputed per-stock metadata and 10 workers."""
+    """Manual scan using cached master, precomputed metadata and rate-aware five workers."""
     scan_started = time.perf_counter()
     master = load_nse_fo_equity_master()
     if master.empty:
@@ -550,9 +583,9 @@ def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict,
     process_seconds_total = 0.0
     completed_since_ui = 0
 
-    # Upstox currently documents 50 standard API requests/sec and 500/minute.
-    # Ten concurrent workers speed up network waiting without approaching the per-second cap.
-    with ThreadPoolExecutor(max_workers=10, thread_name_prefix="project-a-manual") as executor:
+    # Match the legacy fast scanner's five workers. The shared request gate and
+    # global 429 cooldown prevent request bursts and coordinated retry storms.
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="project-a-manual") as executor:
         future_to_symbol = {executor.submit(_scan_one_stock, task): task[0] for task in tasks}
         for number, future in enumerate(as_completed(future_to_symbol), start=1):
             symbol = future_to_symbol[future]
@@ -588,7 +621,7 @@ def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict,
     stats = {
         "stocks": total, "scanned": scanned, "rows": fetched_rows, "errors": errors,
         "elapsed_seconds": round(elapsed, 2), "api_seconds_sum": round(api_seconds_total, 2),
-        "processing_seconds_sum": round(process_seconds_total, 2), "workers": 10
+        "processing_seconds_sum": round(process_seconds_total, 2), "workers": 5
     }
     return results, stats
 
