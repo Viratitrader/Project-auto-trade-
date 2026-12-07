@@ -99,9 +99,14 @@ with row3[0]:
 with row3[1]:
     st.markdown('<div class="cell-title">Auto Scan</div>', unsafe_allow_html=True)
     auto_scan = st.toggle("Auto ON/OFF", value=False, key="auto_scan")
-with row3[2]:
-    st.markdown('<div class="cell-title">Ratio Scan</div>', unsafe_allow_html=True)
-    manual_clicked = st.button("Ratio Scan", type="primary", use_container_width=True)
+
+# Keep the two scan actions in their own dedicated row. Each button triggers
+# exactly one scanner; neither button shares a click handler with the other.
+st.markdown('<div class="cell-title">Choose Scanner</div>', unsafe_allow_html=True)
+scan_buttons = st.columns(2, gap="small")
+with scan_buttons[0]:
+    manual_clicked = st.button("Ratio Scan", type="primary", use_container_width=True, key="ratio_scan_button")
+with scan_buttons[1]:
     premium_clicked = st.button("Premium Scan", use_container_width=True, key="premium_scan_button")
 
 # ------------------------- Scanner engine -------------------------
@@ -667,8 +672,14 @@ else:
     if auto_scan:
         st.warning("Auto Scan ON દેખાય છે, પરંતુ આ buildમાં REST Manual Scan જ સક્રિય છે. Live WebSocket adapter અલગથી integrate અને test કર્યા પછી જ continuous Auto Scan સક્રિય થશે.")
 
-    if manual_clicked or premium_clicked:
-        scan_mode = "premium" if premium_clicked else "ratio"
+    if manual_clicked:
+        scan_mode = "ratio"
+    elif premium_clicked:
+        scan_mode = "premium"
+    else:
+        scan_mode = None
+
+    if scan_mode is not None:
         scan_label = "Premium Scan" if scan_mode == "premium" else "Ratio Scan"
         try:
             with st.spinner(f"{scan_label}: Upstoxમાંથી NSE F&Oના બધા સ્ટોકની Option Chain મેળવી રહ્યા છીએ..."):
