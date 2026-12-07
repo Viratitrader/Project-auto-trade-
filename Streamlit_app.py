@@ -94,6 +94,14 @@ with row3[2]:
     st.markdown('<div class="cell-title">Manual Scan</div>', unsafe_allow_html=True)
     manual_clicked = st.button("Manual Scan", type="primary", use_container_width=True)
 
+# New independent CE / PE premium limits. Existing controls and their order stay unchanged.
+st.divider()
+premium_cols = st.columns(2, gap="small")
+with premium_cols[0]:
+    ce_max_premium = st.number_input("CE Maximum Premium (₹)", min_value=0, max_value=50000, value=50000, step=500, key="ce_max_premium")
+with premium_cols[1]:
+    pe_max_premium = st.number_input("PE Maximum Premium (₹)", min_value=0, max_value=50000, value=50000, step=500, key="pe_max_premium")
+
 # ------------------------- Scanner engine -------------------------
 RATIOS = {"1:3": (1, 3), "3:10": (3, 10), "1:4": (1, 4), "2:7": (2, 7)}
 
@@ -158,7 +166,7 @@ def prepare_chain(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     return x
 
 
-def build_company_result(g: pd.DataFrame, cfg: dict) -> Optional[dict]:
+def build_company_result(g: pd.DataFrame, cfg: dict) -> List[dict]:
     """Build the same qualifying result using indexed Python records instead of nested pandas iterrows/filtering."""
     ratio_pair = RATIOS[cfg["ratio"]]
     option_rows = []
@@ -196,6 +204,12 @@ def build_company_result(g: pd.DataFrame, cfg: dict) -> Optional[dict]:
         for base_index, base in enumerate(records):
             base_delta = abs(float(base["delta"]))
             if base_delta < abs_min or base_delta > abs_max:
+                continue
+
+            # Premium cap is applied to the selected option's LTP multiplied by lot size.
+            premium_cap = float(cfg["ce_max_premium"] if opt == "CE" else cfg["pe_max_premium"])
+            premium_value = float(base["premium"]) * int(base["lot_size"])
+            if premium_value > premium_cap:
                 continue
 
             base_strike_value = float(base["strike"])
@@ -272,31 +286,25 @@ def build_company_result(g: pd.DataFrame, cfg: dict) -> Optional[dict]:
                 "Base D/C": f"{base_kind} ₹{abs(base_amt):,.0f}", "Review Strike": review_text, "Review Price": review_price,
                 "Review D/C": f"{r_kind} ₹{abs(r_amt):,.0f}" if r_amt is not None else "—",
                 "Lot Size": lot_size, "Review Name": f"R{max(steps - 1, 0)}" if steps > 1 else "",
-                "Matched Spread": chosen["name"], "Matched Amount": chosen["amount"], "F&O Ban": bool(base["ban"])
+                "Matched Spread": chosen["name"], "Matched Amount": chosen["amount"],
+                "Premium Value": round(premium_value, 2), "F&O Ban": bool(base["ban"])
             })
 
-    if not option_rows:
-        return None
-    # Same CE/PE winner selection as before.
-    return sorted(option_rows, key=lambda z: z["Matched Amount"], reverse=(cfg["result_limit"] >= 0))[0]
+    # Return every qualifying Delta + premium match, not only one winner per stock.
+    return option_rows
 
 
 def run_scanner(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     clean = prepare_chain(df, cfg)
     rows = []
     for _, group in clean.groupby("symbol", sort=False):
-        result = build_company_result(group, cfg)
-        if result:
-            rows.append(result)
+        result_rows = build_company_result(group, cfg)
+        if result_rows:
+            rows.extend(result_rows)
     out = pd.DataFrame(rows)
     if not out.empty:
-        # Preserve the earlier ranking convention; qualification rules above are unchanged.
-        matched = pd.to_numeric(out["Matched Amount"], errors="coerce").fillna(0.0)
-        if float(cfg["result_limit"]) < 0:
-            out["_rank_amount"] = matched.abs()
-        else:
-            out["_rank_amount"] = matched.clip(lower=0)
-        out = out.sort_values("_rank_amount", ascending=False, kind="stable").drop(columns=["_rank_amount"]).reset_index(drop=True)
+        # New requested ordering: lowest LTP × Lot Size first, highest last.
+        out = out.sort_values("Premium Value", ascending=True, kind="stable").reset_index(drop=True)
     return out
 
 
@@ -548,9 +556,7 @@ def _scan_one_stock(task):
             # would repeat numeric conversion, dropna, filtering, groupby and DataFrame
             # construction. Feed the same normalized rows to the existing company logic.
             stock_df = pd.DataFrame.from_records(stock_records)
-            company_result = build_company_result(stock_df, cfg)
-            if company_result:
-                result_records = [company_result]
+            result_records = build_company_result(stock_df, cfg)
             del stock_df
         process_seconds = time.perf_counter() - process_started
         del stock_records, chain, lot_by_key
@@ -615,7 +621,8 @@ def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict,
 
     results = pd.DataFrame.from_records(matched_rows)
     if not results.empty:
-        results = results.sort_values("Matched Amount", ascending=(cfg["result_limit"] < 0), kind="stable").reset_index(drop=True)
+        # New requested ordering: lowest LTP × Lot Size first, highest last.
+        results = results.sort_values("Premium Value", ascending=True, kind="stable").reset_index(drop=True)
 
     elapsed = time.perf_counter() - scan_started
     stats = {
@@ -634,7 +641,8 @@ with st.expander("Upstox API / Market Data Status", expanded=False):
     st.write("Manual Scan સમયે Upstox Instrument Masterમાંથી NSE F&O Equityના બધા શેર શોધી, પસંદ કરેલી expiryની Option Chain મેળવવામાં આવશે.")
 
 cfg = {"delta_min": delta_min, "delta_max": delta_max, "ratio": ratio, "option": option,
-       "expiry": expiry, "vol_gap": vol_gap, "result_limit": result_value, "cost_limit": spread_cost}
+       "expiry": expiry, "vol_gap": vol_gap, "result_limit": result_value, "cost_limit": spread_cost,
+       "ce_max_premium": ce_max_premium, "pe_max_premium": pe_max_premium}
 
 if delta_min > delta_max:
     st.error("Delta Min, Max Delta કરતાં મોટું ન હોઈ શકે.")
@@ -694,7 +702,8 @@ if isinstance(results, pd.DataFrame) and not results.empty:
         delta = safe_text(row.get("Delta", ""))
         lot = safe_text(row.get("Lot Size", row.get("lot_size", "")))
         date_text = safe_text(row.get("Result Date", ""))
-        meta = " · ".join(x for x in [opt, f"Δ {delta}" if delta else "", f"LOT {lot}" if lot else ""] if x)
+        premium_value_text = f"PREM ₹{float(row.get('Premium Value', 0)):,.0f}" if pd.notna(row.get("Premium Value", None)) else ""
+        meta = " · ".join(x for x in [opt, f"Δ {delta}" if delta else "", f"LOT {lot}" if lot else "", premium_value_text] if x)
         cards.append(f'<div class="{card_class}">')
         cards.append('<div class="result-head">')
         cards.append(f'<div class="result-company">{company}<span class="result-date">{date_text}</span></div>')
