@@ -100,8 +100,9 @@ with row3[1]:
     st.markdown('<div class="cell-title">Auto Scan</div>', unsafe_allow_html=True)
     auto_scan = st.toggle("Auto ON/OFF", value=False, key="auto_scan")
 with row3[2]:
-    st.markdown('<div class="cell-title">Manual Scan</div>', unsafe_allow_html=True)
-    manual_clicked = st.button("Manual Scan", type="primary", use_container_width=True)
+    st.markdown('<div class="cell-title">Ratio Scan</div>', unsafe_allow_html=True)
+    manual_clicked = st.button("Ratio Scan", type="primary", use_container_width=True)
+    premium_clicked = st.button("Premium Scan", use_container_width=True, key="premium_scan_button")
 
 # ------------------------- Scanner engine -------------------------
 RATIOS = {"1:3": (1, 3), "3:10": (3, 10), "1:4": (1, 4), "2:7": (2, 7)}
@@ -207,11 +208,8 @@ def build_company_result(g: pd.DataFrame, cfg: dict) -> List[dict]:
             if base_delta < abs_min or base_delta > abs_max:
                 continue
 
-            # Premium cap is applied to the selected option's LTP multiplied by lot size.
-            premium_cap = float(cfg["ce_max_premium"] if opt == "CE" else cfg["pe_max_premium"])
+            # Ratio Scan is independent of the separate Maximum Premium Scan.
             premium_value = float(base["premium"]) * int(base["lot_size"])
-            if premium_value > premium_cap:
-                continue
 
             base_strike_value = float(base["strike"])
             base_iv = float(base["iv"])
@@ -512,7 +510,7 @@ def fetch_one_option_chain(instrument_key: str, expiry_date: str) -> list:
 
 def _scan_one_stock(task):
     """Fetch and calculate one stock; skip redundant pandas cleaning/groupby work."""
-    symbol, underlying_key, chosen_expiry, lot_by_key, option_choice, cfg = task
+    symbol, underlying_key, chosen_expiry, lot_by_key, option_choice, cfg, scan_mode = task
     started = time.perf_counter()
     api_seconds = 0.0
     try:
@@ -553,12 +551,28 @@ def _scan_one_stock(task):
         fetched_count = len(stock_records)
         result_records = []
         if stock_records:
-            # Every record above is already normalized and valid. Calling run_scanner()
-            # would repeat numeric conversion, dropna, filtering, groupby and DataFrame
-            # construction. Feed the same normalized rows to the existing company logic.
-            stock_df = pd.DataFrame.from_records(stock_records)
-            result_records = build_company_result(stock_df, cfg)
-            del stock_df
+            if scan_mode == "premium":
+                # Independent Premium Scan: no ratio, spread, target or review calculation.
+                for record in stock_records:
+                    delta_abs = abs(float(record["delta"]))
+                    if delta_abs < float(cfg["delta_min"]) or delta_abs > float(cfg["delta_max"]):
+                        continue
+                    premium_value = float(record["premium"]) * int(record["lot_size"])
+                    cap = float(cfg["ce_max_premium"] if record["option"] == "CE" else cfg["pe_max_premium"])
+                    if premium_value <= cap:
+                        result_records.append({
+                            "Company": record["symbol"], "Option": record["option"],
+                            "Delta": round(float(record["delta"]), 3),
+                            "Strike": float(record["strike"]), "LTP": float(record["premium"]),
+                            "Lot Size": int(record["lot_size"]),
+                            "Premium Value": round(premium_value, 2),
+                            "Expiry": record["expiry"], "F&O Ban": bool(record["ban"])
+                        })
+            else:
+                # Ratio Scan retains the existing spread calculation path.
+                stock_df = pd.DataFrame.from_records(stock_records)
+                result_records = build_company_result(stock_df, cfg)
+                del stock_df
         process_seconds = time.perf_counter() - process_started
         del stock_records, chain, lot_by_key
         return str(symbol), fetched_count, result_records, None, True, api_seconds, process_seconds
@@ -566,7 +580,7 @@ def _scan_one_stock(task):
         return str(symbol), 0, [], str(exc), False, api_seconds, max(0.0, time.perf_counter() - started - api_seconds)
 
 
-def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict, progress) -> tuple[pd.DataFrame, dict]:
+def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict, progress, scan_mode: str = "ratio") -> tuple[pd.DataFrame, dict]:
     """Manual scan using cached master, precomputed metadata and rate-aware five workers."""
     scan_started = time.perf_counter()
     master = load_nse_fo_equity_master()
@@ -579,7 +593,7 @@ def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict,
         if not chosen_expiry:
             continue
         lot_by_key = dict(zip(contracts["instrument_key"].astype(str), contracts["lot_size"].astype(int)))
-        tasks.append((symbol, underlying_key, chosen_expiry, lot_by_key, option_choice, cfg))
+        tasks.append((symbol, underlying_key, chosen_expiry, lot_by_key, option_choice, cfg, scan_mode))
 
     total = len(tasks)
     matched_rows = []
@@ -614,7 +628,8 @@ def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict,
             # Updating Streamlit's progress widget for every single stock adds UI overhead.
             # Refresh it every five completions and always on the final stock.
             if number % 5 == 0 or number == total:
-                progress.progress(number / max(total, 1), text=f"Manual Scan: {number}/{total} stocks")
+                label = "Premium Scan" if scan_mode == "premium" else "Ratio Scan"
+                progress.progress(number / max(total, 1), text=f"{label}: {number}/{total} stocks")
 
     del tasks, future_to_symbol, master
     if not scanned and errors:
@@ -622,8 +637,9 @@ def scan_all_stocks_streaming(expiry_choice: str, option_choice: str, cfg: dict,
 
     results = pd.DataFrame.from_records(matched_rows)
     if not results.empty:
-        # New requested ordering: lowest LTP × Lot Size first, highest last.
-        results = results.sort_values("Premium Value", ascending=True, kind="stable").reset_index(drop=True)
+        # Premium Scan order: lowest LTP × Lot Size first. Ratio results retain stable amount order.
+        if scan_mode == "premium":
+            results = results.sort_values("Premium Value", ascending=True, kind="stable").reset_index(drop=True)
 
     elapsed = time.perf_counter() - scan_started
     stats = {
@@ -650,20 +666,27 @@ if delta_min > delta_max:
 else:
     if auto_scan:
         st.warning("Auto Scan ON દેખાય છે, પરંતુ આ buildમાં REST Manual Scan જ સક્રિય છે. Live WebSocket adapter અલગથી integrate અને test કર્યા પછી જ continuous Auto Scan સક્રિય થશે.")
-    if manual_clicked:
+
+    if manual_clicked or premium_clicked:
+        scan_mode = "premium" if premium_clicked else "ratio"
+        scan_label = "Premium Scan" if scan_mode == "premium" else "Ratio Scan"
         try:
-            with st.spinner("Upstoxમાંથી NSE F&Oના બધા સ્ટોકની Option Chain મેળવી રહ્યા છીએ..."):
+            with st.spinner(f"{scan_label}: Upstoxમાંથી NSE F&Oના બધા સ્ટોકની Option Chain મેળવી રહ્યા છીએ..."):
                 progress = st.progress(0, text="Upstox Instrument Master લોડ થઈ રહ્યું છે...")
-                results, api_stats = scan_all_stocks_streaming(expiry, option, cfg, progress)
+                scanned_results, api_stats = scan_all_stocks_streaming(expiry, option, cfg, progress, scan_mode=scan_mode)
                 progress.empty()
-                st.session_state["scan_results"] = results
-                st.session_state["scan_timestamp"] = pd.Timestamp.now().strftime("%d-%m-%Y %H:%M:%S")
-                st.session_state["api_stats"] = api_stats
-            st.success(f"API Scan પૂર્ણ: {api_stats['scanned']}/{api_stats['stocks']} F&O શેર તપાસ્યા • {api_stats['rows']} option rows તપાસ્યાં • {len(results)} Results • {api_stats['elapsed_seconds']} sec • {api_stats['workers']} workers.")
+                if scan_mode == "premium":
+                    st.session_state["premium_scan_results"] = scanned_results
+                    st.session_state["premium_api_stats"] = api_stats
+                else:
+                    st.session_state["scan_results"] = scanned_results
+                    st.session_state["scan_timestamp"] = pd.Timestamp.now().strftime("%d-%m-%Y %H:%M:%S")
+                    st.session_state["api_stats"] = api_stats
+            st.success(f"{scan_label} પૂર્ણ: {api_stats['scanned']}/{api_stats['stocks']} F&O શેર તપાસ્યા • {api_stats['rows']} option rows તપાસ્યાં • {len(scanned_results)} Results • {api_stats['elapsed_seconds']} sec • {api_stats['workers']} workers.")
             if api_stats["errors"]:
                 st.warning(f"{len(api_stats['errors'])} શેરની API વિનંતી નિષ્ફળ ગઈ. નીચેના પ્રથમ 5 જુઓ: " + " | ".join(api_stats["errors"][:5]))
         except Exception as exc:
-            st.error(f"Upstox API Scan નિષ્ફળ: {exc}")
+            st.error(f"{scan_label} નિષ્ફળ: {exc}")
 
 # ------------------------- Result Card -------------------------
 st.divider()
@@ -719,6 +742,35 @@ if isinstance(results, pd.DataFrame) and not results.empty:
     cards.append('</div>')
     st.markdown("".join(cards), unsafe_allow_html=True)
 else:
-    st.info("હજુ કોઈ Result નથી. Upstox APIમાંથી બધા NSE F&O Equity શેર સ્કેન કરવા Manual Scan દબાવો.")
+    st.info("હજુ કોઈ Ratio Result નથી. Ratio Scan દબાવો.")
+
+# ------------------------- Separate Premium Results -------------------------
+st.divider()
+st.markdown("### 💎 Premium Scan Results")
+premium_results = st.session_state.get("premium_scan_results", pd.DataFrame())
+if isinstance(premium_results, pd.DataFrame) and not premium_results.empty:
+    premium_cards = ['<div class="result-list">']
+    for _, row in premium_results.iterrows():
+        is_ban = bool(row.get("F&O Ban", False))
+        card_class = "result-card ban-row" if is_ban else "result-card"
+        company = safe_text(row.get("Company", ""))
+        opt = safe_text(row.get("Option", ""))
+        delta_text = safe_text(row.get("Delta", ""))
+        lot_text = safe_text(row.get("Lot Size", ""))
+        premium_value = float(row.get("Premium Value", 0) or 0)
+        premium_cards.append(f'<div class="{card_class}">')
+        premium_cards.append('<div class="result-head">')
+        premium_cards.append(f'<div class="result-company">{company}</div>')
+        premium_cards.append(f'<div class="result-meta">{opt} · Δ {delta_text} · LOT {lot_text}</div>')
+        premium_cards.append('</div>')
+        premium_cards.append('<div class="spread-row">')
+        premium_cards.append(f'<div class="spread-cell"><span class="spread-label">STRIKE</span><span class="spread-value">{safe_text(row.get("Strike", ""))}</span></div>')
+        premium_cards.append(f'<div class="spread-cell"><span class="spread-label">LTP</span><span class="spread-value">₹{float(row.get("LTP", 0)):,.2f}</span></div>')
+        premium_cards.append(f'<div class="spread-cell"><span class="spread-label">LTP × LOT</span><span class="spread-value">₹{premium_value:,.0f}</span></div>')
+        premium_cards.append('</div></div>')
+    premium_cards.append('</div>')
+    st.markdown("".join(premium_cards), unsafe_allow_html=True)
+else:
+    st.info("હજુ કોઈ Premium Result નથી. અલગથી Premium Scan દબાવો.")
 
 st.caption("સાવચેતી: હાલ Upstox REST Option Chain પરથી Manual Scan થાય છે. Live WebSocket Auto Scan, NSEના સત્તાવાર Result Date અને F&O Ban feed હજી જોડવાના બાકી છે. પરિણામો ટ્રેડિંગ નિર્ણય પહેલાં ચકાસો.")
